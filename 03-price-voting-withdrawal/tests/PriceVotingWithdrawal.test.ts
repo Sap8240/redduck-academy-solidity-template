@@ -361,7 +361,45 @@ describe("PriceVotingWithdrawal", function () {
       await viem.assertions.revertWithCustomError(voting.write.finalize(), voting, "AlreadyFinalized");
     });
 
-    it("sets the winning price and emits PriceFinalized", async function () {
+    it("picks the heaviest price after votes only (no withdrawals)", async function () {
+      const { voting, votingEnd, alice, bob, carol } = await networkHelpers.loadFixture(deployFixture);
+
+      // 100: 30 + 25 = 55 · 200: 40 · 300: 50  → 100 wins
+      await voting.write.vote([100n, parseEther("30")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("40")], { account: bob.account });
+      await voting.write.vote([300n, parseEther("50")], { account: carol.account });
+      await voting.write.vote([100n, parseEther("25")], { account: bob.account });
+      await endVoting(votingEnd);
+
+      // proposals arrive in an unhelpful order: lightest first, then the true winner
+      await voting.write.propose([200n]);
+      await voting.write.propose([300n]);
+      await voting.write.propose([100n]);
+      await endChallenge(votingEnd);
+      await viem.assertions.emitWithArgs(voting.write.finalize(), voting, "PriceFinalized", [100n, parseEther("55")]);
+
+      assert.equal(await voting.read.currentTokenPrice(), 100n);
+      assert.equal(await voting.read.finalized(), true);
+    });
+
+    it("picks the heaviest price when many distinct prices were voted on (votes only)", async function () {
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+
+      // prices 1..40, each with weight equal to its own value; 777 gets 41 → strict winner
+      for (let p = 1n; p <= 40n; p++) await voting.write.vote([p, p], { account: alice.account });
+      await voting.write.vote([777n, 41n], { account: bob.account });
+      await endVoting(votingEnd);
+
+      // someone proposes a decent-but-wrong price, the winner's backer challenges
+      await voting.write.propose([40n]);
+      await voting.write.propose([777n], { account: bob.account });
+      await endChallenge(votingEnd);
+      await voting.write.finalize();
+
+      assert.equal(await voting.read.currentTokenPrice(), 777n);
+    });
+
+    it("sets the winning price after a withdrawal flips the leader, and emits PriceFinalized", async function () {
       const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
       await voting.write.vote([100n, parseEther("50")], { account: alice.account });
       await voting.write.vote([200n, parseEther("40")], { account: bob.account });
