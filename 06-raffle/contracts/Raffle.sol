@@ -69,6 +69,7 @@ contract Raffle is VRFConsumerBaseV2Plus {
     uint256 public randomWord;
 
     bool public claimed;
+    address public winner; // set when the prize is claimed, so the result stays readable on-chain
 
     error ZeroAmount();
     error DepositsClosed();
@@ -178,7 +179,9 @@ contract Raffle is VRFConsumerBaseV2Plus {
         // (no overflow possible after the first check).
         if (point < e.start || point - e.start >= e.weight) revert InvalidClaim();
 
+        // Payout state is written before the transfer (checks-effects-interactions).
         claimed = true;
+        winner = msg.sender;
         uint256 prize = pot;
 
         token.safeTransfer(msg.sender, prize);

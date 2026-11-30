@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { network } from "hardhat";
-import { getAddress, maxUint256, parseEther } from "viem";
+import { getAddress, maxUint256, parseEther, zeroAddress } from "viem";
 
 const { viem, networkHelpers } = await network.connect();
 
@@ -426,11 +426,24 @@ describe("Raffle: failure modes and weighted-pick boundaries", function () {
       assert.equal((await f.btc.read.balanceOf([f.alice.account.address])) - before, parseEther("6"));
       assert.equal(await f.btc.read.balanceOf([f.raffle.address]), 0n);
       assert.equal(await f.raffle.read.claimed(), true);
+      assert.equal(await f.raffle.read.winner(), getAddress(f.alice.account.address));
 
       const [picked] = await f.raffle.getEvents.WinnerPicked({}, { fromBlock: 0n });
       assert.equal(picked.args.winner, getAddress(f.alice.account.address));
 
       await viem.assertions.revertWithCustomError(f.raffle.write.claim([0n], { account: f.alice.account }), f.raffle, "AlreadyClaimed");
+    });
+
+    it("leaves winner unset until the prize is claimed", async function () {
+      const f = await networkHelpers.loadFixture(deployFixture);
+      await threeEntries(f);
+      assert.equal(await f.raffle.read.winner(), zeroAddress);
+
+      await drawWith(f, 3n * parseEther("1") * BTC_PRICE); // carol's first point
+      assert.equal(await f.raffle.read.winner(), zeroAddress); // randomness alone doesn't settle
+
+      await f.raffle.write.claim([2n], { account: f.carol.account });
+      assert.equal(await f.raffle.read.winner(), getAddress(f.carol.account.address));
     });
 
     it("rejects someone else claiming with the winning index", async function () {
