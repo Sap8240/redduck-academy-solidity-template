@@ -26,17 +26,18 @@ describe("PriceVotingWithdrawal", function () {
     return { token, voting, votingEnd, deployer, alice, bob, carol };
   }
 
-  async function endVoting(votingEnd: bigint) {
-    await networkHelpers.time.increaseTo(votingEnd);
-  }
+  const endVoting = (votingEnd: bigint) => networkHelpers.time.increaseTo(votingEnd);
+  const endChallenge = async (votingEnd: bigint) =>
+    networkHelpers.time.increaseTo(votingEnd + BigInt(ONE_DAY));
 
   it("deploys", async function () {
     const { token, voting, votingEnd } = await networkHelpers.loadFixture(deployFixture);
 
     assert.equal(await voting.read.token(), getAddress(token.address));
     assert.equal(await voting.read.votingEnd(), votingEnd);
+    assert.equal(await voting.read.challengeEnd(), votingEnd + BigInt(ONE_DAY));
     assert.deepEqual(await voting.read.leader(), [0n, 0n, false]);
-    assert.equal(await voting.read.candidateCount(), 0n);
+    assert.equal(await voting.read.finalized(), false);
   });
 
   describe("vote", function () {
@@ -49,7 +50,6 @@ describe("PriceVotingWithdrawal", function () {
       assert.equal(await voting.read.votesOf([alice.account.address, 100n]), parseEther("50"));
       assert.equal(await voting.read.lockedOf([alice.account.address]), parseEther("50"));
       assert.equal(await token.read.balanceOf([voting.address]), parseEther("50"));
-      assert.deepEqual(await voting.read.leader(), [100n, parseEther("50"), false]);
     });
 
     it("emits Voted", async function () {
@@ -73,27 +73,24 @@ describe("PriceVotingWithdrawal", function () {
       assert.equal(await voting.read.weightOf([100n]), parseEther("80"));
       assert.equal(await voting.read.weightOf([200n]), parseEther("20"));
       assert.equal(await voting.read.lockedOf([alice.account.address]), parseEther("70"));
-      assert.deepEqual(await voting.read.leader(), [100n, parseEther("80"), false]);
+      assert.equal(await voting.read.votesOf([alice.account.address, 200n]), parseEther("20"));
     });
 
-    it("moves the leader when another price overtakes it", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+    it("costs the same gas no matter how many prices already exist", async function () {
+      const { voting, alice, bob, carol } = await networkHelpers.loadFixture(deployFixture);
+      const publicClient = await viem.getPublicClient();
 
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("51")], { account: bob.account });
+      // Same kind of call both times (a first-time voter, a fresh price), so storage
+      // costs match. Only the number of existing prices differs: 1 vs 30.
+      await voting.write.vote([1n, 1n], { account: alice.account });
+      const h1 = await voting.write.vote([1000n, 1n], { account: bob.account });
+      const gasFew = (await publicClient.getTransactionReceipt({ hash: h1 })).gasUsed;
 
-      assert.deepEqual(await voting.read.leader(), [200n, parseEther("51"), false]);
-    });
+      for (let p = 2n; p <= 30n; p++) await voting.write.vote([p, 1n], { account: alice.account });
+      const h2 = await voting.write.vote([2000n, 1n], { account: carol.account });
+      const gasMany = (await publicClient.getTransactionReceipt({ hash: h2 })).gasUsed;
 
-    it("reports a tie", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("50")], { account: bob.account });
-
-      const [, weight, tied] = await voting.read.leader();
-      assert.equal(weight, parseEther("50"));
-      assert.equal(tied, true);
+      assert.equal(gasMany, gasFew);
     });
 
     it("reverts after votingEnd", async function () {
@@ -153,75 +150,15 @@ describe("PriceVotingWithdrawal", function () {
       );
     });
 
-    it("hands the lead to the runner-up when the leader loses weight", async function () {
-      // The case that breaks the "running maximum" pattern from the previous task.
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("40")], { account: bob.account });
-      assert.deepEqual(await voting.read.leader(), [100n, parseEther("50"), false]);
-
-      await voting.write.withdraw([100n, parseEther("20")], { account: alice.account });
-
-      assert.deepEqual(await voting.read.leader(), [200n, parseEther("40"), false]);
-    });
-
-    it("removes a price from the candidates when its weight reaches 0", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("10")], { account: bob.account });
-      assert.equal(await voting.read.candidateCount(), 2n);
-
-      await voting.write.withdraw([100n, parseEther("50")], { account: alice.account });
-
-      assert.equal(await voting.read.candidateCount(), 1n);
-      assert.deepEqual(await voting.read.leader(), [200n, parseEther("10"), false]);
-    });
-
-    it("leaves no leader when everyone withdraws", async function () {
+    it("lets a voter change their mind: withdraw from one price, vote for another", async function () {
       const { voting, alice } = await networkHelpers.loadFixture(deployFixture);
 
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.withdraw([100n, parseEther("50")], { account: alice.account });
-
-      assert.deepEqual(await voting.read.leader(), [0n, 0n, false]);
-      assert.equal(await voting.read.candidateCount(), 0n);
-    });
-
-    it("lets a price come back after being removed", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.withdraw([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("10")], { account: bob.account });
-      await voting.write.vote([100n, parseEther("20")], { account: alice.account });
-
-      assert.deepEqual(await voting.read.leader(), [100n, parseEther("20"), false]);
-      assert.equal(await voting.read.candidateCount(), 2n);
-    });
-
-    it("lets a voter change their mind: withdraw from one price, vote for another", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
       await voting.write.vote([100n, parseEther("60")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("50")], { account: bob.account });
       await voting.write.withdraw([100n, parseEther("60")], { account: alice.account });
       await voting.write.vote([200n, parseEther("60")], { account: alice.account });
 
-      assert.deepEqual(await voting.read.leader(), [200n, parseEther("110"), false]);
-    });
-
-    it("creates a tie by withdrawing", async function () {
-      const { voting, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
-      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await voting.write.vote([200n, parseEther("40")], { account: bob.account });
-      await voting.write.withdraw([100n, parseEther("10")], { account: alice.account });
-
-      const [, weight, tied] = await voting.read.leader();
-      assert.equal(weight, parseEther("40"));
-      assert.equal(tied, true);
+      assert.equal(await voting.read.weightOf([100n]), 0n);
+      assert.equal(await voting.read.weightOf([200n]), parseEther("60"));
     });
 
     it("reverts when withdrawing more than locked behind that price", async function () {
@@ -263,8 +200,8 @@ describe("PriceVotingWithdrawal", function () {
     });
   });
 
-  describe("after votingEnd", function () {
-    it("lets voters withdraw without changing the result", async function () {
+  describe("withdraw after votingEnd", function () {
+    it("returns tokens but leaves the frozen weights alone", async function () {
       const { token, voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
 
       await voting.write.vote([100n, parseEther("50")], { account: alice.account });
@@ -275,19 +212,21 @@ describe("PriceVotingWithdrawal", function () {
 
       assert.equal(await token.read.balanceOf([alice.account.address]), parseEther("1000"));
       assert.equal(await voting.read.lockedOf([alice.account.address]), 0n);
-      // frozen: 100 still wins
       assert.equal(await voting.read.weightOf([100n]), parseEther("50"));
-      assert.deepEqual(await voting.read.leader(), [100n, parseEther("50"), false]);
 
+      // 100 still wins
+      await voting.write.propose([100n]);
+      await endChallenge(votingEnd);
       await voting.write.finalize();
       assert.equal(await voting.read.currentTokenPrice(), 100n);
     });
 
-    it("still stops a voter withdrawing twice", async function () {
+    it("works after finalize too, and still stops a double withdrawal", async function () {
       const { voting, votingEnd, alice } = await networkHelpers.loadFixture(deployFixture);
 
       await voting.write.vote([100n, parseEther("50")], { account: alice.account });
-      await endVoting(votingEnd);
+      await endChallenge(votingEnd);
+      await voting.write.finalize();
       await voting.write.withdraw([100n, parseEther("50")], { account: alice.account });
 
       await viem.assertions.revertWithCustomError(
@@ -298,28 +237,138 @@ describe("PriceVotingWithdrawal", function () {
     });
   });
 
-  describe("finalize", function () {
-    it("reverts before votingEnd", async function () {
-      const { voting } = await networkHelpers.loadFixture(deployFixture);
+  describe("propose (challenge phase)", function () {
+    it("reverts during voting", async function () {
+      const { voting, alice } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
 
-      await viem.assertions.revertWithCustomError(voting.write.finalize(), voting, "VotingActive");
+      await viem.assertions.revertWithCustomError(voting.write.propose([100n]), voting, "VotingActive");
+    });
+
+    it("reverts after the challenge period", async function () {
+      const { voting, votingEnd, alice } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await endChallenge(votingEnd);
+
+      await viem.assertions.revertWithCustomError(voting.write.propose([100n]), voting, "ChallengeEnded");
+    });
+
+    it("accepts the first proposal with weight and emits Proposed", async function () {
+      const { voting, votingEnd, deployer, alice } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await endVoting(votingEnd);
+
+      await viem.assertions.emitWithArgs(voting.write.propose([100n]), voting, "Proposed", [
+        getAddress(deployer.account.address),
+        100n,
+        parseEther("50"),
+        false,
+      ]);
+      assert.deepEqual(await voting.read.leader(), [100n, parseEther("50"), false]);
+    });
+
+    it("rejects a price with no weight", async function () {
+      const { voting, votingEnd } = await networkHelpers.loadFixture(deployFixture);
+      await endVoting(votingEnd);
+
+      await viem.assertions.revertWithCustomError(voting.write.propose([999n]), voting, "NotHeavier");
+    });
+
+    it("lets a heavier price replace the candidate", async function () {
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("70")], { account: bob.account });
+      await endVoting(votingEnd);
+
+      await voting.write.propose([100n]); // someone claims the wrong winner
+      await voting.write.propose([200n], { account: bob.account }); // challenged
+
+      assert.deepEqual(await voting.read.leader(), [200n, parseEther("70"), false]);
+    });
+
+    it("rejects a lighter price and a repeat of the candidate", async function () {
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("70")], { account: bob.account });
+      await endVoting(votingEnd);
+      await voting.write.propose([200n]);
+
+      await viem.assertions.revertWithCustomErrorWithArgs(voting.write.propose([100n]), voting, "NotHeavier", [
+        100n,
+        parseEther("50"),
+        parseEther("70"),
+      ]);
+      await viem.assertions.revertWithCustomError(voting.write.propose([200n]), voting, "NotHeavier");
+    });
+
+    it("records a tie when an equal-weight price is proposed", async function () {
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("50")], { account: bob.account });
+      await endVoting(votingEnd);
+
+      await voting.write.propose([100n]);
+      await voting.write.propose([200n]);
+
+      assert.deepEqual(await voting.read.leader(), [100n, parseEther("50"), true]);
+      // the tie is already on record, so a third proposal changes nothing
+      await viem.assertions.revertWithCustomError(voting.write.propose([200n]), voting, "NotHeavier");
+    });
+
+    it("lets a heavier price break a recorded tie", async function () {
+      const { voting, votingEnd, alice, bob, carol } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("50")], { account: bob.account });
+      await voting.write.vote([300n, parseEther("60")], { account: carol.account });
+      await endVoting(votingEnd);
+
+      await voting.write.propose([100n]);
+      await voting.write.propose([200n]);
+      await voting.write.propose([300n]);
+
+      assert.deepEqual(await voting.read.leader(), [300n, parseEther("60"), false]);
+    });
+
+    it("uses the weight after withdrawals, not the peak weight", async function () {
+      // The case that broke the running-maximum pattern from the previous task.
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.vote([200n, parseEther("40")], { account: bob.account });
+      await voting.write.withdraw([100n, parseEther("20")], { account: alice.account }); // 100 → 30
+      await endVoting(votingEnd);
+
+      await voting.write.propose([100n]);
+      await voting.write.propose([200n]); // 40 > 30, challenge succeeds
+
+      assert.deepEqual(await voting.read.leader(), [200n, parseEther("40"), false]);
+    });
+  });
+
+  describe("finalize", function () {
+    it("reverts during voting and during the challenge period", async function () {
+      const { voting, votingEnd } = await networkHelpers.loadFixture(deployFixture);
+
+      await viem.assertions.revertWithCustomError(voting.write.finalize(), voting, "ChallengeActive");
+      await endVoting(votingEnd);
+      await viem.assertions.revertWithCustomError(voting.write.finalize(), voting, "ChallengeActive");
     });
 
     it("reverts when called twice", async function () {
       const { voting, votingEnd } = await networkHelpers.loadFixture(deployFixture);
-      await endVoting(votingEnd);
+      await endChallenge(votingEnd);
       await voting.write.finalize();
 
       await viem.assertions.revertWithCustomError(voting.write.finalize(), voting, "AlreadyFinalized");
     });
 
-    it("sets the winning price, accounting for withdrawals, and emits PriceFinalized", async function () {
+    it("sets the winning price and emits PriceFinalized", async function () {
       const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
-
       await voting.write.vote([100n, parseEther("50")], { account: alice.account });
       await voting.write.vote([200n, parseEther("40")], { account: bob.account });
       await voting.write.withdraw([100n, parseEther("20")], { account: alice.account });
       await endVoting(votingEnd);
+      await voting.write.propose([200n]);
+      await endChallenge(votingEnd);
 
       await viem.assertions.emitWithArgs(voting.write.finalize(), voting, "PriceFinalized", [
         200n,
@@ -331,28 +380,42 @@ describe("PriceVotingWithdrawal", function () {
 
     it("leaves the price at 0 with no votes", async function () {
       const { voting, votingEnd } = await networkHelpers.loadFixture(deployFixture);
-      await endVoting(votingEnd);
+      await endChallenge(votingEnd);
       await voting.write.finalize();
 
       assert.equal(await voting.read.currentTokenPrice(), 0n);
       assert.equal(await voting.read.finalized(), true);
     });
 
-    it("leaves the price at 0 on a tie", async function () {
-      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
+    it("leaves the price at 0 when everyone withdrew", async function () {
+      const { voting, votingEnd, alice } = await networkHelpers.loadFixture(deployFixture);
+      await voting.write.vote([100n, parseEther("50")], { account: alice.account });
+      await voting.write.withdraw([100n, parseEther("50")], { account: alice.account });
+      await endVoting(votingEnd);
+      await viem.assertions.revertWithCustomError(voting.write.propose([100n]), voting, "NotHeavier");
+      await endChallenge(votingEnd);
+      await voting.write.finalize();
 
+      assert.equal(await voting.read.currentTokenPrice(), 0n);
+    });
+
+    it("leaves the price at 0 on a recorded tie", async function () {
+      const { voting, votingEnd, alice, bob } = await networkHelpers.loadFixture(deployFixture);
       await voting.write.vote([100n, parseEther("50")], { account: alice.account });
       await voting.write.vote([200n, parseEther("50")], { account: bob.account });
       await endVoting(votingEnd);
+      await voting.write.propose([100n]);
+      await voting.write.propose([200n]);
+      await endChallenge(votingEnd);
       await voting.write.finalize();
 
       assert.equal(await voting.read.currentTokenPrice(), 0n);
     });
   });
 
-  describe("heap stays correct under a random sequence of votes and withdrawals", function () {
-    it("matches a simple off-chain model after every step", async function () {
-      const { voting, alice, bob, carol } = await networkHelpers.loadFixture(deployFixture);
+  describe("end-to-end against an off-chain model", function () {
+    it("finalizes to the true winner after random votes, withdrawals, and proposals", async function () {
+      const { voting, votingEnd, alice, bob, carol } = await networkHelpers.loadFixture(deployFixture);
       const voters = [alice, bob, carol];
       const prices = [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n];
 
@@ -363,7 +426,6 @@ describe("PriceVotingWithdrawal", function () {
         return seed % n;
       };
 
-      // model: votes[voterIdx][price]
       const votes = voters.map(() => new Map<bigint, bigint>());
       const weightOf = (p: bigint) => votes.reduce((sum, m) => sum + (m.get(p) ?? 0n), 0n);
 
@@ -382,20 +444,25 @@ describe("PriceVotingWithdrawal", function () {
           await voting.write.vote([price, amount], { account });
           votes[v].set(price, held + amount);
         }
-
-        const weights = prices.map(weightOf);
-        const max = weights.reduce((a, b) => (a > b ? a : b), 0n);
-        const atMax = prices.filter((_, i) => weights[i] === max);
-        const nonZero = weights.filter((w) => w > 0n).length;
-
-        const [lPrice, lWeight, lTied] = await voting.read.leader();
-        assert.equal(lWeight, max, `step ${step}: weight`);
-        assert.equal(await voting.read.candidateCount(), BigInt(nonZero), `step ${step}: count`);
-        if (max > 0n) {
-          assert.ok(atMax.includes(lPrice), `step ${step}: leader ${lPrice} not among ${atMax}`);
-          assert.equal(lTied, atMax.length > 1, `step ${step}: tied`);
-        }
       }
+
+      for (const p of prices) assert.equal(await voting.read.weightOf([p]), weightOf(p), `weight of ${p}`);
+
+      await endVoting(votingEnd);
+
+      // Proposers act in a random order; rejected proposals are fine.
+      const order = [...prices].sort(() => rand(3) - 1);
+      for (const p of order) await voting.write.propose([p]).catch(() => {});
+
+      await endChallenge(votingEnd);
+      await voting.write.finalize();
+
+      const weights = prices.map(weightOf);
+      const max = weights.reduce((a, b) => (a > b ? a : b), 0n);
+      const atMax = prices.filter((_, i) => weights[i] === max);
+      const expected = max > 0n && atMax.length === 1 ? atMax[0] : 0n;
+
+      assert.equal(await voting.read.currentTokenPrice(), expected);
     });
   });
 });

@@ -1,84 +1,82 @@
 # Reflection: handling leader changes caused by withdrawal
 
-## The strategy: an on-chain max-heap ordered by weight
+## The strategy: claim-and-challenge, with no loops anywhere
 
-`PriceVotingWithdrawal` keeps every price that currently has non-zero weight in
-a binary max-heap (`_heap`), with an index map (`_heapPos`) so a price can be
-found in O(1).
+`PriceVotingWithdrawal` doesn't track the leader during voting. It only keeps
+the weight of each price (`weightOf[price]`). After voting ends, it resolves the
+winner with a short **challenge period**:
 
-| Operation | What happens to the heap | Cost |
-| --- | --- | --- |
-| `vote(price, amount)` | weight goes up → insert if new, then **sift up** | O(log n) |
-| `withdraw(price, amount)` during voting | weight goes down → **sift down**, or **remove** if it hits 0 | O(log n) |
-| `leader()` | read the root | O(1) |
-| `withdraw` after `votingEnd` | nothing, because weights are frozen | O(1) |
+| Phase | Time | Calls | Cost |
+| --- | --- | --- | --- |
+| Voting | `[deploy, votingEnd)` | `vote`, `withdraw` (each updates `weightOf`) | O(1) |
+| Challenge | `[votingEnd, votingEnd + 1 day)` | `propose(price)` (weights are frozen) | O(1) |
+| Settled | `[votingEnd + 1 day, …)` | `finalize()` once | O(1) |
 
-`n` is the number of prices that currently have weight, not the number ever
-proposed, because zero-weight prices are removed.
+`withdraw` is allowed in every phase. After `votingEnd` it only returns tokens
+and never touches `weightOf`, so the result can't change after voting closes.
 
-**Ties** cost nothing extra. In a max-heap every node is ≤ its parent. So if any
-price has the same weight as the root, its parent equals the root too, and so
-on all the way up. That means one of the root's two children has the same
-weight. `leader()` checks `_heap[1]` and `_heap[2]` and reports `tied`.
-`finalize()` leaves the price unchanged on a tie or when there are no votes,
-just like the previous task.
+`propose(price)` checks the claim against **only the current candidate**:
 
-**Call order:** vote and withdraw freely until `votingEnd`. After that,
-`leader()` is the final answer and `finalize()` writes it to `currentTokenPrice`.
-There is no settlement step and no challenge window. Withdrawing after
-`votingEnd` only returns tokens and never changes the result.
+- `weightOf[price] > candidateWeight` → `price` becomes the candidate (and any tie is cleared)
+- `weightOf[price] == candidateWeight`, different price → a tie is recorded
+- anything else → `NotHeavier` revert
 
-## Why this design and not the others
+When the window closes, `finalize()` sets `currentTokenPrice` to the candidate.
+If there's no candidate or a recorded tie, it leaves the price at 0, the same
+rule as the previous task.
 
-I considered three ways to find the leader after a withdrawal:
+**No function has a loop**, so no voter can make anyone else's transaction more
+expensive. The test `"costs the same gas no matter how many prices already exist"`
+checks this: the same vote costs exactly the same gas whether 1 or 30 other
+prices exist.
 
-1. **Claim-and-challenge after voting ends.** Weights freeze at `votingEnd`.
-   Anyone can then propose a price as the winner, and others can replace it
-   with a heavier one during a challenge window. Every call is O(1), but it adds
-   a settlement phase and a waiting period. It also depends on someone honest
-   actually showing up to challenge. If nobody does, a wrong answer stands.
-2. **Sorted linked list with caller-supplied hints.** Also O(1) per call, and
-   the head is always the leader. The catch is that every `vote`/`withdraw`
-   caller has to compute the right neighbors off-chain. If two transactions
-   race, the hint goes stale and the call reverts. This makes the contract
-   harder to call and harder to test.
-3. **Max-heap (chosen).** Correct at every moment and needs no off-chain
-   help, no trusted caller and no extra phase. The leader is readable the
-   moment voting ends. The price is O(log n) storage writes per vote or
-   withdrawal.
+### Why this gives the right answer
 
-I picked the heap because it keeps the contract **self-contained**: the answer
-is always correct on-chain, the interface stays as simple as the previous task
-(`vote`, `withdraw`, `leader`, `finalize`), and there's no liveness assumption.
+Weights are frozen once the challenge phase starts, and each accepted proposal
+must be strictly heavier than the one before it. So the final candidate is the
+heaviest price **that anyone proposed**. As long as someone proposes the true
+heaviest price (or one tied with it), the result is correct.
 
-**Gas trade-off.** Someone could spam the heap with many 1-wei votes on
-different prices to make other voters' calls more expensive. Because the cost
-grows with log n, a million spam prices only means about 20 levels of
-swapping. Each spam price also costs the attacker a transaction. And if they
-withdraw the spam, those prices are removed from the heap again.
+The assumption is that at least one honest or self-interested party shows up
+during the window. That's a reasonable assumption: supporters of the real winner
+have a direct reason to propose it, it costs one cheap transaction, and anyone
+can work out the true weights off-chain from the `Voted` / `Withdrawn` events.
+
+## Why not the other approaches
+
+1. **Running maximum (previous task).** It's wrong once weights can go down.
+   See below.
+2. **On-chain max-heap (my first submission).** It's always correct with no
+   extra phase, but every vote or withdrawal runs a sift loop whose length grows
+   with the number of distinct prices. Voters control that number: one voter can
+   open thousands of 1-wei prices and make everyone else's transactions more
+   expensive. Logarithmic growth is still growth that voters control, so I
+   dropped it.
+3. **Sorted linked list with caller-supplied hints.** It can be O(1) on-chain,
+   but every caller has to compute neighbors off-chain. Two transactions that
+   race make each other's hints stale and revert, so honest voters get griefed.
+   Claim-and-challenge needs off-chain work only from proposers, and only once,
+   after the weights are already frozen.
 
 ## Why the previous task's pattern fails here
 
-The previous contract kept a **running maximum** (`_leaderPrice`,
-`_leaderWeight`, `_tied`). On each vote it compared only the price that just
-changed against the current leader. That is correct only if **weights never
-go down**, because then the price that just grew is the only one that can
-become the new maximum.
+The previous contract kept a running maximum (`_leaderPrice`, `_leaderWeight`,
+`_tied`) and on each vote compared only the price that just changed. That only
+works if weights never go down, because then the price that just grew is the
+only one that can become the new maximum.
 
-Withdrawal breaks that assumption:
+With withdrawals:
 
-- Say 100 has weight 50 and 200 has weight 40, so 100 leads. Alice withdraws
-  20 from 100, which drops it to 30.
+- 100 has weight 50 and 200 has weight 40, so 100 leads. Alice withdraws 20
+  from 100, which drops it to 30.
 - The running maximum still says "100 / 50", but the real leader is 200.
-- To fix it you would have to find the next-heaviest price. The old contract
-  has no record of the other prices, and any `uint256` can be a price, so
-  there's nothing to scan. Even if it kept a list, scanning it would be
-  unbounded gas that an attacker could push past the block limit.
-- `_tied` breaks the same way. A withdrawal can create a tie, or break one,
-  between prices that weren't part of that call.
+- Repairing it means finding the next-heaviest price. That requires either a
+  scan over every price (unbounded, voter-controlled iteration) or a sorted
+  structure (the heap's log-n loops, or a hinted list).
 
-The heap solves this because it always knows who's next: a withdrawal pushes
-the old leader down, and the runner-up rises to the root in at most log n swaps.
-The test `"hands the lead to the runner-up when the leader loses weight"` is
-exactly this scenario. The random test checks the heap against a simple model
-kept in the test after each of 60 steps.
+Claim-and-challenge avoids the problem. While weights are still changing, it
+never tries to know the leader. Once they're frozen, checking "is this heavier
+than the current candidate?" is a single comparison. The tests
+`"uses the weight after withdrawals, not the peak weight"` and the random
+end-to-end test (60 random votes and withdrawals, then proposals in a random
+order, compared against a simple model in the test) cover exactly this.
